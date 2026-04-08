@@ -186,13 +186,14 @@ def run_task_evaluation(task_difficulty: str, num_episodes: int = 3) -> dict:
     
     # Compute final score (0.0 to 1.0)
     avg_reward = total_reward / max(num_episodes, 1)
+    avg_reward_norm = max(0.0, min(1.0, avg_reward))
     accuracy = total_correct_decisions / max(total_decisions, 1)
-    final_score = max(0.0, min(1.0, (avg_reward + accuracy) / 2.0))
+    final_score = max(0.0, min(1.0, (avg_reward_norm + accuracy) / 2.0))
     
     return {
         "task": task_difficulty,
         "episodes": num_episodes,
-        "avg_reward": round(avg_reward, 3),
+        "avg_reward": round(avg_reward_norm, 3),
         "accuracy": round(accuracy, 3),
         "final_score": round(min(1.0, max(0.0, final_score)), 3),
         "episode_scores": [round(s, 3) for s in episode_scores],
