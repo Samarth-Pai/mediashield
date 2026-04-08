@@ -1,0 +1,240 @@
+"""
+MediaShield Baseline Inference Script
+Demonstrates agent evaluation on MediaShield environment with proper logging format.
+"""
+
+import os
+import json
+from datetime import date
+from environment import MediaShieldEnvironment
+from models import Action, State
+
+try:
+    from openai import OpenAI
+except ImportError:
+    print("Warning: OpenAI client not installed. Using fallback heuristics only.")
+    OpenAI = None
+
+
+class MediaShieldInferenceAgent:
+    """Baseline agent for MediaShield environment using LLM."""
+    
+    def __init__(self):
+        """Initialize the inference agent."""
+        self.api_base_url = os.getenv("API_BASE_URL", "https://router.huggingface.co/v1")
+        self.model_name = os.getenv("MODEL_NAME", "openai/gpt-oss-120b:fastest")
+        self.hf_token = os.getenv("HF_TOKEN", "")
+        
+        # Hugging Face token is used as the OpenAI API key for the router.
+        if OpenAI and self.hf_token:
+            self.client = OpenAI(
+                api_key=self.hf_token,
+                base_url=self.api_base_url,
+            )
+        else:
+            self.client = None
+    
+    def decide_action(self, case_info: dict) -> str:
+        """
+        Decide an action based on media case information.
+        Returns: authenticate, flag_manipulated, escalate, or request_evidence
+        """
+        if self.client is None:
+            return self._fallback_decision(case_info)
+        
+        try:
+            # Prepare prompt for LLM
+            prompt = self._prepare_prompt(case_info)
+            
+            # Call LLM
+            response = self.client.chat.completions.create(
+                model=self.model_name,
+                messages=[
+                    {
+                        "role": "system",
+                        "content": "You are a media authenticity expert. Analyze the provided metadata and clues "
+                                 "to decide if media is authentic, manipulated, needs escalation, or requires more evidence. "
+                                 "Respond with exactly one action: authenticate, flag_manipulated, escalate, or request_evidence."
+                    },
+                    {
+                        "role": "user",
+                        "content": prompt
+                    }
+                ],
+                temperature=0.0,
+                max_tokens=16,
+            )
+            
+            # Parse response
+            decision_text = response.choices[0].message.content.strip().lower()
+            action = self._parse_decision(decision_text)
+            return action
+        
+        except Exception as e:
+            print(f"Warning: LLM call failed ({e}). Using fallback decision.")
+            return self._fallback_decision(case_info)
+    
+    def _prepare_prompt(self, case_info: dict) -> str:
+        """Prepare a prompt for the LLM."""
+        clues = case_info.get("clues", {})
+        description = case_info.get("description", "")
+        media_type = case_info.get("media_type", "unknown")
+        
+        prompt = f"""
+Analyze this media case:
+
+Media Type: {media_type}
+Description: {description}
+
+Metadata Clues (0.0=none/normal, 1.0=strong indicator):
+- Source Reliability: {clues.get('source_reliability', 0.5):.2f}
+- Upload Pattern Anomaly: {clues.get('upload_pattern_anomaly', 0.5):.2f}
+- Metadata Inconsistency: {clues.get('metadata_inconsistency', 0.5):.2f}
+- Artifact Indicators: {clues.get('artifact_indicators', 0.5):.2f}
+
+Based on these clues, is the media:
+1. authentic - Likely genuine
+2. flag_manipulated - Likely deepfake/manipulated
+3. escalate - High uncertainty, needs human review
+4. request_evidence - Need more data to decide
+
+Respond with ONLY the action name.
+"""
+        return prompt
+    
+    def _parse_decision(self, decision_text: str) -> str:
+        """Parse LLM response into valid action."""
+        decision_text = decision_text.lower()
+        
+        if "flag_manipulated" in decision_text or "flag" in decision_text or "manipulated" in decision_text:
+            return Action.FLAG_MANIPULATED.value
+        elif "request_evidence" in decision_text or "request" in decision_text or "evidence" in decision_text:
+            return Action.REQUEST_EVIDENCE.value
+        elif "escalate" in decision_text:
+            return Action.ESCALATE.value
+        elif "authenticate" in decision_text or "authentic" in decision_text:
+            return Action.AUTHENTICATE.value
+        else:
+            return Action.ESCALATE.value
+    
+    def _fallback_decision(self, case_info: dict) -> str:
+        """Fallback decision using heuristics when LLM unavailable."""
+        clues = case_info.get("clues", {})
+        
+        if not clues:
+            return Action.REQUEST_EVIDENCE.value
+        
+        anomaly_score = (
+            clues.get("upload_pattern_anomaly", 0.0) +
+            clues.get("metadata_inconsistency", 0.0) +
+            clues.get("artifact_indicators", 0.0)
+        ) / 3.0
+        
+        source_score = clues.get("source_reliability", 0.5)
+        
+        # Decision logic
+        if anomaly_score > 0.6:
+            return Action.FLAG_MANIPULATED.value
+        elif anomaly_score > 0.3 and source_score < 0.5:
+            return Action.ESCALATE.value
+        elif anomaly_score > 0.2:
+            return Action.REQUEST_EVIDENCE.value
+        else:
+            return Action.AUTHENTICATE.value
+
+
+def run_task_evaluation(task_difficulty: str, num_episodes: int = 3) -> dict:
+    """
+    Run evaluation on a specific task difficulty.
+    Returns scores and metrics for the task.
+    """
+    env = MediaShieldEnvironment()
+    agent = MediaShieldInferenceAgent()
+    
+    episode_scores = []
+    total_reward = 0.0
+    total_correct_decisions = 0
+    total_decisions = 0
+    
+    for episode_idx in range(num_episodes):
+        # Reset environment
+        state = env.reset()
+        episode_reward = 0.0
+        correct_decisions = 0
+        decisions = 0
+        
+        # Each episode is a single triage decision for the current case.
+        case_info = state.current_case
+            
+        # Get agent decision
+        action = agent.decide_action(case_info)
+        
+        # Execute action
+        response = env.step(action)
+        step_reward = response.reward
+        episode_reward += step_reward
+        
+        # Track correctness
+        if response.info.get("decision_correct"):
+            correct_decisions += 1
+        decisions += 1
+        
+        episode_scores.append(max(0.0, episode_reward))
+        total_reward += episode_reward
+        total_correct_decisions += correct_decisions
+        total_decisions += decisions
+    
+    # Compute final score (0.0 to 1.0)
+    avg_reward = total_reward / max(num_episodes, 1)
+    accuracy = total_correct_decisions / max(total_decisions, 1)
+    final_score = max(0.0, min(1.0, (avg_reward + accuracy) / 2.0))
+    
+    return {
+        "task": task_difficulty,
+        "episodes": num_episodes,
+        "avg_reward": round(avg_reward, 3),
+        "accuracy": round(accuracy, 3),
+        "final_score": round(min(1.0, max(0.0, final_score)), 3),
+        "episode_scores": [round(s, 3) for s in episode_scores],
+    }
+
+
+def main():
+    """Main evaluation loop with proper logging format."""
+    print("[START]")
+    print(json.dumps({"task": "MediaShield Deepfake Triage Evaluation", "mode": "hf_router"}))
+    
+    # Evaluate on all three difficulty levels
+    results = {}
+    
+    for difficulty in ["easy", "medium", "hard"]:
+        print("[STEP]")
+        print(json.dumps({"action": "evaluate_task", "difficulty": difficulty}))
+        
+        try:
+            task_result = run_task_evaluation(difficulty, num_episodes=2)
+            results[difficulty] = task_result
+            
+            print("[STEP]")
+            print(json.dumps({"action": "task_complete", "difficulty": difficulty, "result": task_result}))
+        
+        except Exception as e:
+            print("[STEP]")
+            print(json.dumps({"action": "task_error", "error": str(e), "difficulty": difficulty}))
+            results[difficulty] = {"error": str(e)}
+    
+    # Compute overall score
+    valid_scores = [r.get("final_score", 0.0) for r in results.values() if "final_score" in r]
+    overall_score = sum(valid_scores) / len(valid_scores) if valid_scores else 0.0
+    
+    print("[END]")
+    print(json.dumps({
+        "status": "completed",
+        "overall_score": round(overall_score, 3),
+        "task_results": results,
+        "timestamp": date.today().isoformat()
+    }))
+
+
+if __name__ == "__main__":
+    main()
