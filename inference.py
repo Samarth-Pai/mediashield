@@ -12,7 +12,7 @@ from models import Action, State
 try:
     from openai import OpenAI
 except ImportError:
-    print("Warning: OpenAI client not installed. Using fallback heuristics only.")
+    # Keep stdout strictly structured for evaluator parsing.
     OpenAI = None
 
 
@@ -25,6 +25,24 @@ LOCAL_IMAGE_NAME = os.getenv("LOCAL_IMAGE_NAME")
 
 
 _SCORE_EPSILON = 1e-3
+
+TASK_GRADER_CONFIG = {
+    "easy": {
+        "grader": "grade_easy_task",
+        "start_step": "start_easy_task",
+        "end_func": "end_easy_task",
+    },
+    "medium": {
+        "grader": "grade_medium_task",
+        "start_step": "start_medium_task",
+        "end_func": "end_medium_task",
+    },
+    "hard": {
+        "grader": "grade_hard_task",
+        "start_step": "start_hard_task",
+        "end_func": "end_hard_task",
+    },
+}
 
 
 def _to_exclusive_unit_interval(score: float) -> float:
@@ -87,7 +105,6 @@ class MediaShieldInferenceAgent:
             return action
         
         except Exception as e:
-            print(f"Warning: LLM call failed ({e}). Using fallback decision.")
             return self._fallback_decision(case_info)
     
     def _prepare_prompt(self, case_info: dict) -> str:
@@ -205,12 +222,15 @@ def run_task_evaluation(task_difficulty: str, num_episodes: int = 3) -> dict:
     avg_reward_norm = max(0.0, min(1.0, avg_reward))
     accuracy = total_correct_decisions / max(total_decisions, 1)
     final_score = _to_exclusive_unit_interval((avg_reward_norm + accuracy) / 2.0)
-    grader_name = f"grade_{task_difficulty}_task"
+    grader_meta = TASK_GRADER_CONFIG[task_difficulty]
+    grader_name = grader_meta["grader"]
     
     return {
         "task": task_difficulty,
         "name": task_difficulty,
         "grader": grader_name,
+        "start_step": grader_meta["start_step"],
+        "end_func": grader_meta["end_func"],
         "episodes": num_episodes,
         "avg_reward": round(avg_reward_norm, 3),
         "accuracy": round(accuracy, 3),
@@ -229,25 +249,58 @@ def main():
         "api_base_url": API_BASE_URL,
         "model_name": MODEL_NAME,
         "local_image_name": LOCAL_IMAGE_NAME,
+        "task_graders": [
+            {
+                "task": task_name,
+                "name": task_name,
+                "grader": meta["grader"],
+                "start_step": meta["start_step"],
+                "end_func": meta["end_func"],
+            }
+            for task_name, meta in TASK_GRADER_CONFIG.items()
+        ],
     }))
     
     # Evaluate on all three difficulty levels
     results = {}
     
     for difficulty in ["easy", "medium", "hard"]:
+        grader_meta = TASK_GRADER_CONFIG[difficulty]
         print("[STEP]")
-        print(json.dumps({"action": "evaluate_task", "difficulty": difficulty}))
+        print(json.dumps({
+            "action": "task_start",
+            "difficulty": difficulty,
+            "task": difficulty,
+            "grader": grader_meta["grader"],
+            "start_step": grader_meta["start_step"],
+        }))
         
         try:
             task_result = run_task_evaluation(difficulty, num_episodes=2)
             results[difficulty] = task_result
             
             print("[STEP]")
-            print(json.dumps({"action": "task_complete", "difficulty": difficulty, "result": task_result}))
+            print(json.dumps({
+                "action": "task_end",
+                "difficulty": difficulty,
+                "task": difficulty,
+                "grader": task_result["grader"],
+                "end_func": task_result["end_func"],
+                "score": task_result["score"],
+                "result": task_result,
+            }))
         
         except Exception as e:
             print("[STEP]")
-            print(json.dumps({"action": "task_error", "error": str(e), "difficulty": difficulty}))
+            print(json.dumps({
+                "action": "task_error",
+                "error": str(e),
+                "difficulty": difficulty,
+                "task": difficulty,
+                "grader": grader_meta["grader"],
+                "start_step": grader_meta["start_step"],
+                "end_func": grader_meta["end_func"],
+            }))
             results[difficulty] = {"error": str(e)}
     
     # Build explicit graded task list for phase-2 validators.
@@ -259,7 +312,9 @@ def main():
                 {
                     "task": difficulty,
                     "name": difficulty,
-                    "grader": result.get("grader", f"grade_{difficulty}_task"),
+                    "grader": result.get("grader", TASK_GRADER_CONFIG[difficulty]["grader"]),
+                    "start_step": result.get("start_step", TASK_GRADER_CONFIG[difficulty]["start_step"]),
+                    "end_func": result.get("end_func", TASK_GRADER_CONFIG[difficulty]["end_func"]),
                     "score": _to_exclusive_unit_interval(float(result.get("score", result["final_score"]))),
                 }
             )
