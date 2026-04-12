@@ -16,6 +16,14 @@ except ImportError:
     OpenAI = None
 
 
+_SCORE_EPSILON = 1e-6
+
+
+def _to_exclusive_unit_interval(score: float) -> float:
+    """Clamp score to be strictly inside (0, 1)."""
+    return max(_SCORE_EPSILON, min(1.0 - _SCORE_EPSILON, score))
+
+
 class MediaShieldInferenceAgent:
     """Baseline agent for MediaShield environment using LLM."""
     
@@ -184,18 +192,20 @@ def run_task_evaluation(task_difficulty: str, num_episodes: int = 3) -> dict:
         total_correct_decisions += correct_decisions
         total_decisions += decisions
     
-    # Compute final score (0.0 to 1.0)
+    # Compute final score and keep it strictly inside (0, 1) for graders.
     avg_reward = total_reward / max(num_episodes, 1)
     avg_reward_norm = max(0.0, min(1.0, avg_reward))
     accuracy = total_correct_decisions / max(total_decisions, 1)
-    final_score = max(0.0, min(1.0, (avg_reward_norm + accuracy) / 2.0))
+    final_score = _to_exclusive_unit_interval((avg_reward_norm + accuracy) / 2.0)
+    grader_name = f"grade_{task_difficulty}_task"
     
     return {
         "task": task_difficulty,
+        "grader": grader_name,
         "episodes": num_episodes,
         "avg_reward": round(avg_reward_norm, 3),
         "accuracy": round(accuracy, 3),
-        "final_score": round(min(1.0, max(0.0, final_score)), 3),
+        "final_score": round(final_score, 6),
         "episode_scores": [round(s, 3) for s in episode_scores],
     }
 
@@ -224,6 +234,19 @@ def main():
             print(json.dumps({"action": "task_error", "error": str(e), "difficulty": difficulty}))
             results[difficulty] = {"error": str(e)}
     
+    # Build explicit graded task list for phase-2 validators.
+    graded_tasks = []
+    for difficulty in ["easy", "medium", "hard"]:
+        result = results.get(difficulty, {})
+        if "final_score" in result:
+            graded_tasks.append(
+                {
+                    "task": difficulty,
+                    "grader": result.get("grader", f"grade_{difficulty}_task"),
+                    "score": _to_exclusive_unit_interval(float(result["final_score"])),
+                }
+            )
+
     # Compute overall score
     valid_scores = [r.get("final_score", 0.0) for r in results.values() if "final_score" in r]
     overall_score = sum(valid_scores) / len(valid_scores) if valid_scores else 0.0
@@ -231,7 +254,8 @@ def main():
     print("[END]")
     print(json.dumps({
         "status": "completed",
-        "overall_score": round(overall_score, 3),
+        "overall_score": round(_to_exclusive_unit_interval(overall_score), 6),
+        "tasks": graded_tasks,
         "task_results": results,
         "timestamp": date.today().isoformat()
     }))
