@@ -4,7 +4,6 @@ Demonstrates agent evaluation on MediaShield environment with proper logging for
 """
 
 import os
-import json
 from datetime import date
 from environment import MediaShieldEnvironment
 from models import Action, State
@@ -27,21 +26,9 @@ LOCAL_IMAGE_NAME = os.getenv("LOCAL_IMAGE_NAME")
 _SCORE_EPSILON = 1e-3
 
 TASK_GRADER_CONFIG = {
-    "easy": {
-        "grader": "grade_easy_task",
-        "start_step": "start_easy_task",
-        "end_func": "end_easy_task",
-    },
-    "medium": {
-        "grader": "grade_medium_task",
-        "start_step": "start_medium_task",
-        "end_func": "end_medium_task",
-    },
-    "hard": {
-        "grader": "grade_hard_task",
-        "start_step": "start_hard_task",
-        "end_func": "end_hard_task",
-    },
+    "easy": "grade_easy_task",
+    "medium": "grade_medium_task",
+    "hard": "grade_hard_task",
 }
 
 
@@ -184,7 +171,7 @@ def run_task_evaluation(task_difficulty: str, num_episodes: int = 3) -> dict:
     env = MediaShieldEnvironment()
     agent = MediaShieldInferenceAgent()
     
-    episode_scores = []
+    step_records = []
     total_reward = 0.0
     total_correct_decisions = 0
     total_decisions = 0
@@ -211,8 +198,18 @@ def run_task_evaluation(task_difficulty: str, num_episodes: int = 3) -> dict:
         if response.info.get("decision_correct"):
             correct_decisions += 1
         decisions += 1
-        
-        episode_scores.append(max(0.0, episode_reward))
+
+        step_reward_norm = _to_exclusive_unit_interval(max(0.0, min(1.0, float(step_reward))))
+        step_records.append(
+            {
+                "step": episode_idx + 1,
+                "action": action,
+                "reward": round(step_reward_norm, 3),
+                "done": episode_idx == num_episodes - 1,
+                "error": "null",
+            }
+        )
+
         total_reward += episode_reward
         total_correct_decisions += correct_decisions
         total_decisions += decisions
@@ -222,123 +219,64 @@ def run_task_evaluation(task_difficulty: str, num_episodes: int = 3) -> dict:
     avg_reward_norm = max(0.0, min(1.0, avg_reward))
     accuracy = total_correct_decisions / max(total_decisions, 1)
     final_score = _to_exclusive_unit_interval((avg_reward_norm + accuracy) / 2.0)
-    grader_meta = TASK_GRADER_CONFIG[task_difficulty]
-    grader_name = grader_meta["grader"]
+    grader_name = TASK_GRADER_CONFIG[task_difficulty]
     
     return {
         "task": task_difficulty,
-        "name": task_difficulty,
         "grader": grader_name,
-        "start_step": grader_meta["start_step"],
-        "end_func": grader_meta["end_func"],
         "episodes": num_episodes,
         "avg_reward": round(avg_reward_norm, 3),
         "accuracy": round(accuracy, 3),
         "score": round(final_score, 6),
         "final_score": round(final_score, 6),
-        "episode_scores": [round(s, 3) for s in episode_scores],
+        "step_records": step_records,
+        "rewards": [rec["reward"] for rec in step_records],
     }
 
 
 def main():
-    """Main evaluation loop with proper logging format."""
-    print("[START]")
-    print(json.dumps({
-        "task": "MediaShield Deepfake Triage Evaluation",
-        "mode": "hf_router",
-        "api_base_url": API_BASE_URL,
-        "model_name": MODEL_NAME,
-        "local_image_name": LOCAL_IMAGE_NAME,
-        "task_graders": [
-            {
-                "task": task_name,
-                "name": task_name,
-                "grader": meta["grader"],
-                "start_step": meta["start_step"],
-                "end_func": meta["end_func"],
-            }
-            for task_name, meta in TASK_GRADER_CONFIG.items()
-        ],
-    }))
-    
-    # Evaluate on all three difficulty levels
+    """Main evaluation loop using strict START/STEP/END text format."""
     results = {}
-    
-    for difficulty in ["easy", "medium", "hard"]:
-        grader_meta = TASK_GRADER_CONFIG[difficulty]
-        print("[STEP]")
-        print(json.dumps({
-            "action": "task_start",
-            "difficulty": difficulty,
-            "task": difficulty,
-            "grader": grader_meta["grader"],
-            "start_step": grader_meta["start_step"],
-        }))
-        
-        try:
-            task_result = run_task_evaluation(difficulty, num_episodes=2)
-            results[difficulty] = task_result
-            
-            print("[STEP]")
-            print(json.dumps({
-                "action": "task_end",
-                "difficulty": difficulty,
-                "task": difficulty,
-                "grader": task_result["grader"],
-                "end_func": task_result["end_func"],
-                "score": task_result["score"],
-                "result": task_result,
-            }))
-        
-        except Exception as e:
-            print("[STEP]")
-            print(json.dumps({
-                "action": "task_error",
-                "error": str(e),
-                "difficulty": difficulty,
-                "task": difficulty,
-                "grader": grader_meta["grader"],
-                "start_step": grader_meta["start_step"],
-                "end_func": grader_meta["end_func"],
-            }))
-            results[difficulty] = {"error": str(e)}
-    
-    # Build explicit graded task list for phase-2 validators.
-    graded_tasks = []
-    for difficulty in ["easy", "medium", "hard"]:
-        result = results.get(difficulty, {})
-        if "final_score" in result:
-            graded_tasks.append(
-                {
-                    "task": difficulty,
-                    "name": difficulty,
-                    "grader": result.get("grader", TASK_GRADER_CONFIG[difficulty]["grader"]),
-                    "start_step": result.get("start_step", TASK_GRADER_CONFIG[difficulty]["start_step"]),
-                    "end_func": result.get("end_func", TASK_GRADER_CONFIG[difficulty]["end_func"]),
-                    "score": _to_exclusive_unit_interval(float(result.get("score", result["final_score"]))),
-                }
-            )
+    env_name = "mediashield"
 
-    # Compute overall score
-    valid_scores = [
-        float(r.get("score", r.get("final_score", 0.0)))
-        for r in results.values()
-        if ("final_score" in r or "score" in r)
-    ]
+    for difficulty in ["easy", "medium", "hard"]:
+        print(f"[START] task={difficulty} env={env_name} model={MODEL_NAME}")
+
+        try:
+            task_result = run_task_evaluation(difficulty, num_episodes=3)
+            results[difficulty] = task_result
+
+            for rec in task_result["step_records"]:
+                print(
+                    f"[STEP] step={rec['step']} action={rec['action']} "
+                    f"reward={rec['reward']:.3f} done={str(rec['done']).lower()} error={rec['error']}"
+                )
+
+            rewards_csv = ",".join(f"{r:.3f}" for r in task_result["rewards"])
+            print(
+                f"[END] success=true steps={len(task_result['step_records'])} "
+                f"score={task_result['score']:.3f} rewards={rewards_csv} "
+                f"grader={task_result['grader']}"
+            )
+            print(f"      -> Avg score '{difficulty}': {task_result['score']:.4f}")
+
+        except Exception as e:
+            print("[STEP] step=1 action=none reward=0.001 done=true error=runtime_exception")
+            print(
+                f"[END] success=false steps=1 score=0.001 rewards=0.001 "
+                f"grader={TASK_GRADER_CONFIG[difficulty]}"
+            )
+            results[difficulty] = {"error": str(e)}
+
+    valid_scores = [float(r.get("score", 0.001)) for r in results.values() if "score" in r]
     overall_score = sum(valid_scores) / len(valid_scores) if valid_scores else 0.0
-    task_scores = {t["task"]: t["score"] for t in graded_tasks}
-    task_graders = {t["task"]: t["grader"] for t in graded_tasks}
-    
-    print("[END]")
-    print(json.dumps({
-        "status": "completed",
-        "overall_score": round(_to_exclusive_unit_interval(overall_score), 6),
-        "tasks": graded_tasks,
-        "task_scores": task_scores,
-        "task_graders": task_graders,
-        "task_results": results,
-        "timestamp": date.today().isoformat()
-    }))
+
+    print("\n===== FINAL SCORES =====")
+    print(f"  easy: {results.get('easy', {}).get('score', 0.001):.4f}")
+    print(f"  medium: {results.get('medium', {}).get('score', 0.001):.4f}")
+    print(f"  hard: {results.get('hard', {}).get('score', 0.001):.4f}")
+    print(f"  Average: {_to_exclusive_unit_interval(overall_score):.4f}")
+    print(f"  Date: {date.today().isoformat()}")
 
 
 if __name__ == "__main__":
