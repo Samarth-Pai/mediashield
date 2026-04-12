@@ -16,7 +16,15 @@ except ImportError:
     OpenAI = None
 
 
-_SCORE_EPSILON = 1e-6
+# Required runtime configuration variables.
+API_BASE_URL = os.getenv("API_BASE_URL", "https://router.huggingface.co/v1")
+MODEL_NAME = os.getenv("MODEL_NAME", "openai/gpt-oss-120b:fastest")
+HF_TOKEN = os.getenv("HF_TOKEN")
+# Optional if using from_docker_image() style workflows.
+LOCAL_IMAGE_NAME = os.getenv("LOCAL_IMAGE_NAME")
+
+
+_SCORE_EPSILON = 1e-3
 
 
 def _to_exclusive_unit_interval(score: float) -> float:
@@ -29,9 +37,9 @@ class MediaShieldInferenceAgent:
     
     def __init__(self):
         """Initialize the inference agent."""
-        self.api_base_url = os.getenv("API_BASE_URL", "https://router.huggingface.co/v1")
-        self.model_name = os.getenv("MODEL_NAME", "openai/gpt-oss-120b:fastest")
-        self.hf_token = os.getenv("HF_TOKEN", "")
+        self.api_base_url = API_BASE_URL
+        self.model_name = MODEL_NAME
+        self.hf_token = HF_TOKEN
         
         # Hugging Face token is used as the OpenAI API key for the router.
         if OpenAI and self.hf_token:
@@ -201,10 +209,12 @@ def run_task_evaluation(task_difficulty: str, num_episodes: int = 3) -> dict:
     
     return {
         "task": task_difficulty,
+        "name": task_difficulty,
         "grader": grader_name,
         "episodes": num_episodes,
         "avg_reward": round(avg_reward_norm, 3),
         "accuracy": round(accuracy, 3),
+        "score": round(final_score, 6),
         "final_score": round(final_score, 6),
         "episode_scores": [round(s, 3) for s in episode_scores],
     }
@@ -213,7 +223,13 @@ def run_task_evaluation(task_difficulty: str, num_episodes: int = 3) -> dict:
 def main():
     """Main evaluation loop with proper logging format."""
     print("[START]")
-    print(json.dumps({"task": "MediaShield Deepfake Triage Evaluation", "mode": "hf_router"}))
+    print(json.dumps({
+        "task": "MediaShield Deepfake Triage Evaluation",
+        "mode": "hf_router",
+        "api_base_url": API_BASE_URL,
+        "model_name": MODEL_NAME,
+        "local_image_name": LOCAL_IMAGE_NAME,
+    }))
     
     # Evaluate on all three difficulty levels
     results = {}
@@ -242,20 +258,29 @@ def main():
             graded_tasks.append(
                 {
                     "task": difficulty,
+                    "name": difficulty,
                     "grader": result.get("grader", f"grade_{difficulty}_task"),
-                    "score": _to_exclusive_unit_interval(float(result["final_score"])),
+                    "score": _to_exclusive_unit_interval(float(result.get("score", result["final_score"]))),
                 }
             )
 
     # Compute overall score
-    valid_scores = [r.get("final_score", 0.0) for r in results.values() if "final_score" in r]
+    valid_scores = [
+        float(r.get("score", r.get("final_score", 0.0)))
+        for r in results.values()
+        if ("final_score" in r or "score" in r)
+    ]
     overall_score = sum(valid_scores) / len(valid_scores) if valid_scores else 0.0
+    task_scores = {t["task"]: t["score"] for t in graded_tasks}
+    task_graders = {t["task"]: t["grader"] for t in graded_tasks}
     
     print("[END]")
     print(json.dumps({
         "status": "completed",
         "overall_score": round(_to_exclusive_unit_interval(overall_score), 6),
         "tasks": graded_tasks,
+        "task_scores": task_scores,
+        "task_graders": task_graders,
         "task_results": results,
         "timestamp": date.today().isoformat()
     }))
